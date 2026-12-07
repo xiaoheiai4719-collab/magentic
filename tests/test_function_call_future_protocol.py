@@ -194,29 +194,29 @@ async def test_non_awaitable_future_marker_preserves_sync_identity(facade, mixed
     assert result[1] == 42
 
 
-class SingleReadFutureLike(FutureLike):
+class SingleUseFutureLike(FutureLike):
     def __init__(self, future):
         super().__init__(future)
-        self.read_count = 0
+        self.await_count = 0
 
-    def result(self):
-        self.read_count += 1
-        assert self.read_count == 1
-        return super().result()
+    def __await__(self):
+        self.await_count += 1
+        assert self.await_count == 1
+        return super().__await__()
 
 
-async def test_shared_future_like_is_resolved_once():
+async def test_shared_future_like_is_awaited_once():
     future = asyncio.get_running_loop().create_future()
     future.set_result(42)
-    value = SingleReadFutureLike(future)
+    value = SingleUseFutureLike(future)
     calls = [FunctionCall(identity, item) for item in [value, "sync", value]]
     assert await AsyncParallelFunctionCall(async_iter(calls))() == (42, "sync", 42)
-    assert value.read_count == 1
+    assert value.await_count == 1
 
 
 async def test_cancellation_before_future_like_wrapper_starts():
     future = asyncio.get_running_loop().create_future()
-    value = SingleReadFutureLike(future)
+    value = SingleUseFutureLike(future)
 
     def cancel_batch():
         current = asyncio.current_task()
@@ -308,3 +308,137 @@ async def test_shared_batch_cancellation_waits_for_cleanup_once(slots):
         producer.cancel()
         future.cancel()
         await asyncio.gather(producer, batch, return_exceptions=True)
+
+
+class LazyFutureLike(FutureLike):
+    def __init__(self, future, release):
+        super().__init__(future)
+        self.release = release
+        self.postprocessing = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.starts = 0
+
+    def __await__(self):
+        async def run():
+            self.starts += 1
+            assert self.starts == 1
+            self.future.set_result(42)
+            try:
+                raw = await self.future
+                self.postprocessing.set()
+                await self.release.wait()
+                return raw + 1
+            finally:
+                self.finished.set()
+
+        return run().__await__()
+
+
+@pytest.mark.parametrize("slots", [1, 2])
+async def test_lazy_result_runs_once_and_is_not_returned_before_postprocessing(slots):
+    loop = asyncio.get_running_loop()
+    control = LazyFutureLike(loop.create_future(), asyncio.Event())
+    control.release.set()
+    assert await control == 43
+    value = LazyFutureLike(loop.create_future(), asyncio.Event())
+    calls = [FunctionCall(identity, value) for _ in range(slots)]
+    batch = asyncio.create_task(AsyncParallelFunctionCall(async_iter(calls))())
+    try:
+        await asyncio.wait_for(value.postprocessing.wait(), timeout=1)
+        assert value.future.done()
+        assert not batch.done()
+        value.release.set()
+        assert await asyncio.wait_for(batch, timeout=1) == (43,) * slots
+        assert value.starts == 1
+        assert value.finished.is_set()
+    finally:
+        value.release.set()
+        value.future.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
+
+
+async def test_batch_can_cancel_postprocessing_after_source_completes():
+    value = LazyFutureLike(asyncio.get_running_loop().create_future(), asyncio.Event())
+    calls = [FunctionCall(identity, value), FunctionCall(identity, value)]
+    batch = asyncio.create_task(AsyncParallelFunctionCall(async_iter(calls))())
+    try:
+        await asyncio.wait_for(value.postprocessing.wait(), timeout=1)
+        assert value.future.result() == 42
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(batch, timeout=1)
+        assert value.finished.is_set()
+    finally:
+        value.release.set()
+        value.future.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
+
+
+@pytest.mark.parametrize("eager", [False, True])
+async def test_early_batch_cancellation_does_not_start_lazy_operation(eager):
+    loop = asyncio.get_running_loop()
+    custom_factory = getattr(asyncio, "eager_task_factory", None)
+    if eager and custom_factory is None:
+        pytest.skip("Eager tasks require Python 3.12")
+    value = LazyFutureLike(loop.create_future(), asyncio.Event())
+
+    def cancel_batch():
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        return value
+
+    calls = [FunctionCall(cancel_batch), FunctionCall(identity, value)]
+
+    async def run_batch():
+        previous_factory = loop.get_task_factory()
+        if eager:
+            loop.set_task_factory(custom_factory)
+        try:
+            return await AsyncParallelFunctionCall(async_iter(calls))()
+        finally:
+            loop.set_task_factory(previous_factory)
+
+    batch = asyncio.create_task(run_batch())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(batch, timeout=1)
+        assert value.future.cancelled()
+        assert value.starts == 0
+    finally:
+        value.release.set()
+        value.future.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
+
+
+async def test_early_cancel_waits_for_cleanup_without_starting_lazy_operation():
+    class LazyCleanupFutureLike(CleanupFutureLike):
+        starts = 0
+
+        def __await__(self):
+            self.starts += 1
+            return super().__await__()
+
+    future = asyncio.get_running_loop().create_future()
+    value = LazyCleanupFutureLike(future)
+
+    def cancel_batch():
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel("stop before start")
+        return value
+
+    calls = [FunctionCall(cancel_batch), FunctionCall(identity, value)]
+    batch = asyncio.create_task(AsyncParallelFunctionCall(async_iter(calls))())
+    try:
+        await asyncio.wait_for(value.cancel_requested.wait(), timeout=1)
+        await asyncio.sleep(0)
+        assert value.cancel_messages == ["stop before start"]
+        assert value.starts == 0
+        assert not batch.done()
+        future.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(batch, timeout=1)
+    finally:
+        future.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
