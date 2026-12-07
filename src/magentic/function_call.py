@@ -18,27 +18,41 @@ T = TypeVar("T")
 P = ParamSpec("P")
 
 
-def _wrap_future_like(value: asyncio.Future[T]) -> asyncio.Task[T]:
-    loop = asyncio.get_running_loop()
-    if value.get_loop() is not loop:
-        msg = "The future belongs to a different event loop"
-        raise ValueError(msg)
+class _FutureLikeBridge(asyncio.Future[T]):
+    """Let gather use a native Future without bypassing the source's cancel hook."""
 
-    started = False
+    def __init__(self, source: asyncio.Future[T]):
+        super().__init__()
+        try:
+            get_loop = source.get_loop
+        except AttributeError:
+            # Match asyncio's fallback for legacy Future-like objects.
+            source_loop = getattr(source, "_loop")  # noqa: B009
+        else:
+            source_loop = get_loop()
+        if source_loop is not self.get_loop():
+            msg = "The future belongs to a different event loop"
+            raise ValueError(msg)
+        self._source = source
+        source.add_done_callback(self._complete)
 
-    async def await_value() -> T:
-        nonlocal started
-        started = True
-        return await value
+    def _complete(self, source: asyncio.Future[T]) -> None:
+        if source.cancelled():
+            try:
+                source.result()
+            except asyncio.CancelledError as error:
+                super().cancel(msg=error.args[0] if error.args else None)
+            return
 
-    def cancel_if_unstarted(task: asyncio.Task[T]) -> None:
-        # Cancelling a Task before its first step never reaches its await.
-        if task.cancelled() and not started:
-            value.cancel()
+        error = source.exception()
+        if error is None:
+            self.set_result(source.result())
+        else:
+            self.set_exception(error)
 
-    task = loop.create_task(await_value())
-    task.add_done_callback(cancel_if_unstarted)
-    return task
+    def cancel(self, msg: str | None = None) -> bool:
+        # The source may stay pending while its producer finishes cleanup.
+        return not self.done() and self._source.cancel(msg=msg)
 
 
 def _create_unique_id() -> str:
@@ -124,7 +138,7 @@ class AsyncParallelFunctionCall(Generic[T]):
             results: dict[int, T] = {}
             tasks: dict[int, asyncio.Future[T]] = {}
             # Keep originals alive so identity keys cannot be reused.
-            wrapped: dict[int, tuple[Awaitable[T], asyncio.Task[T]]] = {}
+            wrapped: dict[int, tuple[Awaitable[T], asyncio.Future[T]]] = {}
             async for function_call in self._function_calls:
                 index = len(results) + len(tasks)
                 result = function_call()
@@ -137,7 +151,7 @@ class AsyncParallelFunctionCall(Generic[T]):
                             # gather's cancellation handling assumes a native Future.
                             wrapped[key] = (
                                 result,
-                                _wrap_future_like(cast("asyncio.Future[T]", result)),
+                                _FutureLikeBridge(cast("asyncio.Future[T]", result)),
                             )
                         tasks[index] = wrapped[key][1]
                     else:
@@ -145,10 +159,13 @@ class AsyncParallelFunctionCall(Generic[T]):
                 else:
                     results[index] = result
 
-            # Only values scheduled above are awaited, never synchronous results.
-            results.update(
-                zip(tasks, await asyncio.gather(*tasks.values()), strict=True)
+            # Pass each Future to gather once, so one batch cancellation calls
+            # its cancel hook once even when it fills multiple result slots.
+            unique_tasks = tuple(dict.fromkeys(tasks.values()))
+            resolved = dict(
+                zip(unique_tasks, await asyncio.gather(*unique_tasks), strict=True)
             )
+            results.update((index, resolved[task]) for index, task in tasks.items())
             return tuple(results[index] for index in range(len(results)))
 
     async def __aiter__(self) -> AsyncIterator[FunctionCall[Awaitable[T] | T]]:
