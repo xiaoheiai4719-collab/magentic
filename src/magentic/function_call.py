@@ -34,25 +34,63 @@ class _FutureLikeBridge(asyncio.Future[T]):
             msg = "The future belongs to a different event loop"
             raise ValueError(msg)
         self._source = source
-        source.add_done_callback(self._complete)
+        self._started = False
+        self._early_cleanup: asyncio.Future[T] | None = None
+        self._runner = self.get_loop().create_task(self._await_source())
+        self._runner.add_done_callback(self._complete)
 
-    def _complete(self, source: asyncio.Future[T]) -> None:
-        if source.cancelled():
+    async def _await_source(self) -> T:
+        # Let the batch register its wait even under an eager task factory.
+        await asyncio.sleep(0)
+        if self._early_cleanup is not None:
+            return await self._early_cleanup
+        self._started = True
+        return await self._source
+
+    def _wait_for_early_cleanup(self, msg: str | None) -> None:
+        cleanup: asyncio.Future[T] = self.get_loop().create_future()
+        self._early_cleanup = cleanup
+
+        def complete(source: asyncio.Future[T]) -> None:
+            error = None if source.cancelled() else source.exception()
+            if error is None:
+                cleanup.cancel(msg=msg)
+            else:
+                cleanup.set_exception(error)
+
+        self._source.add_done_callback(complete)
+
+    def _complete(self, runner: asyncio.Task[T]) -> None:
+        if runner.cancelled():
             try:
-                source.result()
+                runner.result()
             except asyncio.CancelledError as error:
                 super().cancel(msg=error.args[0] if error.args else None)
             return
 
-        error = source.exception()
+        error = runner.exception()
         if error is None:
-            self.set_result(source.result())
+            self.set_result(runner.result())
         else:
             self.set_exception(error)
 
     def cancel(self, msg: str | None = None) -> bool:
-        # The source may stay pending while its producer finishes cleanup.
-        return not self.done() and self._source.cancel(msg=msg)
+        if self.done() or self._runner.done():
+            return False
+        accepted = self._source.cancel(msg=msg)
+        if accepted and not self._started and self._early_cleanup is None:
+            # Wait for cleanup, but don't start an already-cancelled lazy operation.
+            self._wait_for_early_cleanup(msg)
+        elif (
+            not accepted
+            and self._early_cleanup is None
+            and self._source.done()
+            and not self._source.cancelled()
+        ):
+            # The source may already have finished while its await still has work.
+            return self._runner.cancel(msg=msg)
+        # Otherwise let the source finish any cleanup before the runner settles.
+        return accepted
 
 
 def _create_unique_id() -> str:
