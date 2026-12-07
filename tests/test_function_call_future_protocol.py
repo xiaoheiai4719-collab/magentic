@@ -24,15 +24,6 @@ class FutureLike:
     def __await__(self) -> Generator[Any, None, Any]:
         return self.future.__await__()
 
-    def _make_cancelled_error(self):
-        # asyncio.gather uses this hook to preserve cancellation details.
-        try:
-            self.future.result()
-        except asyncio.CancelledError as error:
-            return error
-        message = "Future is not cancelled"
-        raise AssertionError(message)
-
     def get_loop(self):
         return self.future.get_loop()
 
@@ -201,3 +192,43 @@ async def test_non_awaitable_future_marker_preserves_sync_identity(facade, mixed
     result = await AsyncParallelFunctionCall(async_iter(calls))()
     assert result[0] is result[2] is value
     assert result[1] == 42
+
+
+class SingleUseFutureLike(FutureLike):
+    def __init__(self, future):
+        super().__init__(future)
+        self.await_count = 0
+
+    def __await__(self):
+        self.await_count += 1
+        assert self.await_count == 1
+        return super().__await__()
+
+
+async def test_shared_future_like_is_awaited_once():
+    future = asyncio.get_running_loop().create_future()
+    future.set_result(42)
+    value = SingleUseFutureLike(future)
+    calls = [FunctionCall(identity, item) for item in [value, "sync", value]]
+    assert await AsyncParallelFunctionCall(async_iter(calls))() == (42, "sync", 42)
+    assert value.await_count == 1
+
+
+async def test_cancellation_before_future_like_wrapper_starts():
+    future = asyncio.get_running_loop().create_future()
+    value = SingleUseFutureLike(future)
+
+    def cancel_batch():
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        return value
+
+    calls = [FunctionCall(cancel_batch), FunctionCall(identity, value)]
+    task = asyncio.create_task(AsyncParallelFunctionCall(async_iter(calls))())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        assert future.cancelled()
+    finally:
+        future.cancel()
