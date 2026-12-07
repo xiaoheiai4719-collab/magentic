@@ -8,7 +8,7 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
-from typing import Any, Generic, ParamSpec, TypeVar
+from typing import Any, Generic, ParamSpec, TypeVar, cast
 from uuid import uuid4
 
 from magentic.logger import logfire
@@ -16,6 +16,29 @@ from magentic.streaming import CachedAsyncIterable, CachedIterable
 
 T = TypeVar("T")
 P = ParamSpec("P")
+
+
+def _wrap_future_like(value: asyncio.Future[T]) -> asyncio.Task[T]:
+    loop = asyncio.get_running_loop()
+    if value.get_loop() is not loop:
+        msg = "The future belongs to a different event loop"
+        raise ValueError(msg)
+
+    started = False
+
+    async def await_value() -> T:
+        nonlocal started
+        started = True
+        return await value
+
+    def cancel_if_unstarted(task: asyncio.Task[T]) -> None:
+        # Cancelling a Task before its first step never reaches its await.
+        if task.cancelled() and not started:
+            value.cancel()
+
+    task = loop.create_task(await_value())
+    task.add_done_callback(cancel_if_unstarted)
+    return task
 
 
 def _create_unique_id() -> str:
@@ -100,11 +123,25 @@ class AsyncParallelFunctionCall(Generic[T]):
         with logfire.span("Executing async parallel function call"):
             results: dict[int, T] = {}
             tasks: dict[int, asyncio.Future[T]] = {}
+            # Keep originals alive so identity keys cannot be reused.
+            wrapped: dict[int, tuple[Awaitable[T], asyncio.Task[T]]] = {}
             async for function_call in self._function_calls:
                 index = len(results) + len(tasks)
                 result = function_call()
                 if inspect.isawaitable(result):
-                    tasks[index] = asyncio.ensure_future(result)
+                    if asyncio.isfuture(result) and not isinstance(
+                        result, asyncio.Future
+                    ):
+                        key = id(result)
+                        if key not in wrapped:
+                            # gather's cancellation handling assumes a native Future.
+                            wrapped[key] = (
+                                result,
+                                _wrap_future_like(cast("asyncio.Future[T]", result)),
+                            )
+                        tasks[index] = wrapped[key][1]
+                    else:
+                        tasks[index] = asyncio.ensure_future(result)
                 else:
                     results[index] = result
 
